@@ -164,10 +164,25 @@ def main() -> None:
                 width="stretch",
                 alt="Extracted invoice line items",
             )
-            st.metric(
-                "Total",
-                data.get("total") if data.get("total") is not None else "N/A",
-            )
+            total = data.get("total")
+            if total is None:
+                estimated_total = 0.0
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+
+                    qty = item.get("qty")
+                    price = item.get("price")
+                    if isinstance(price, str):
+                        price = price.replace(",", "").lower().replace("rs", "").strip()
+                    try:
+                        estimated_total += float(qty) * float(price)
+                    except (TypeError, ValueError):
+                        continue
+
+                st.metric("Estimated total", estimated_total)
+            else:
+                st.metric("Total", total)
 
 
 if __name__ == "__main__":
