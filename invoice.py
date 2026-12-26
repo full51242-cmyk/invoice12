@@ -6,7 +6,7 @@ import os
 from PIL import Image, UnidentifiedImageError
 import streamlit as st
 from dotenv import load_dotenv
-from groq import APIError
+from groq import APIError, RateLimitError
 from langchain_core.messages import HumanMessage
 from langchain_groq import ChatGroq
 
@@ -14,7 +14,11 @@ PROMPT = """Extract the invoice details and return only a valid JSON object with
 these fields: vendor, invoice_no, date, items, tax, total.
 Each item must contain name, qty, and price. Use null for any field that is not
 visible in the invoice; do not guess. Use an array for items, even if it is empty.
-Do not include markdown or any text outside the JSON object."""
+Do not include markdown or any text outside the JSON object.
+If the image is a product page instead of an invoice, put the store name in
+vendor, the visible product name and price in items, and set invoice_no, date,
+tax, and total to null. Include only details visible in the image.
+Return compact JSON with no extra spaces or explanation."""
 
 
 def normalize_image(image_data: bytes) -> bytes:
@@ -43,7 +47,12 @@ def encode_image(image_data: bytes) -> str:
 
 def extract_data(image_url: str) -> str:
     # Invoice image ko Groq vision model se extract karo.
-    llm = ChatGroq(model="qwen/qwen3.8-27b", temperature=0)
+    llm = ChatGroq(
+        model="qwen/qwen3.8-27b",
+        temperature=0,
+        max_tokens=900,
+        reasoning_effort="none",
+    )
     message = HumanMessage(
         content=[
             {"type": "text", "text": PROMPT},
@@ -132,6 +141,9 @@ def main() -> None:
 
             try:
                 raw = extract_data(encode_image(normalized_image))
+            except RateLimitError:
+                st.warning("Limit poori ho gayi, 1 minute baad dobara try karein.")
+                return
             except (APIError, ValueError) as exc:
                 st.error(f"Invoice extraction failed: {exc}")
                 return
