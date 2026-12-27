@@ -2,23 +2,27 @@ import base64
 import io
 import json
 import os
+import time
 
 from PIL import Image, UnidentifiedImageError
+import pandas as pd
+import pymupdf
 import streamlit as st
 from dotenv import load_dotenv
 from groq import APIError, RateLimitError
 from langchain_core.messages import HumanMessage
 from langchain_groq import ChatGroq
 
-PROMPT = """Extract the invoice details and return only a valid JSON object with exactly
-these fields: vendor, invoice_no, date, items, tax, total.
-Each item must contain name, qty, and price. Use null for any field that is not
-visible in the invoice; do not guess. Use an array for items, even if it is empty.
-Do not include markdown or any text outside the JSON object.
-If the image is a product page instead of an invoice, put the store name in
-vendor, the visible product name and price in items, and set invoice_no, date,
-tax, and total to null. Include only details visible in the image.
-Return compact JSON with no extra spaces or explanation."""
+PROMPT = """You extract data from one invoice page. Return only JSON with this shape:
+{"invoice_number": string|null, "date": string|null, "vendor": string|null,
+ "items": [{"description": string, "quantity": number|null, "unit_price": number|null, "amount": number|null}],
+ "total": number|null}
+Copy values exactly as printed. Use null for anything missing or unreadable. Never
+guess or calculate. If a page has only line items or only totals, return what is there."""
+
+MAX_FILES_PER_BATCH = 20
+MAX_RATE_LIMIT_RETRIES = 3
+RATE_LIMIT_RETRY_DELAY_SECONDS = 60
 
 
 def normalize_image(image_data: bytes) -> bytes:
@@ -38,6 +42,23 @@ def normalize_image(image_data: bytes) -> bytes:
     ) as exc:
         raise ValueError("Uploaded file is not a readable image.") from exc
     return output.getvalue()
+
+
+def render_pdf_pages(pdf_data: bytes) -> list[bytes]:
+    try:
+        with pymupdf.open(stream=pdf_data, filetype="pdf") as document:
+            if document.needs_pass:
+                raise ValueError("Password-protected PDFs are not supported.")
+            pages = [
+                page.get_pixmap(dpi=150).tobytes("png")
+                for page in document
+            ]
+    except pymupdf.FileDataError as exc:
+        raise ValueError("Uploaded file is not a readable PDF.") from exc
+
+    if not pages:
+        raise ValueError("Uploaded PDF has no pages.")
+    return pages
 
 
 def encode_image(image_data: bytes) -> str:
@@ -65,6 +86,18 @@ def extract_data(image_url: str) -> str:
     return response.content
 
 
+def extract_data_with_retries(image_url: str) -> str:
+    retries = 0
+    while True:
+        try:
+            return extract_data(image_url)
+        except RateLimitError:
+            if retries >= MAX_RATE_LIMIT_RETRIES:
+                raise
+            retries += 1
+            time.sleep(RATE_LIMIT_RETRY_DELAY_SECONDS)
+
+
 def parse_json(raw: str) -> dict:
     # Model ke extra text ke beech JSON object parse karo.
     start = raw.find("{")
@@ -78,12 +111,39 @@ def parse_json(raw: str) -> dict:
     return result if isinstance(result, dict) else {}
 
 
+def dataframe_to_excel(dataframe: pd.DataFrame) -> bytes:
+    output = io.BytesIO()
+    dataframe.to_excel(output, index=False, engine="openpyxl")
+    return output.getvalue()
+
+
+def page_result_to_rows(file_name: str, page_number: int, result: dict) -> list[dict]:
+    items = result["items"] or [None]
+    return [
+        {
+            "file": file_name,
+            "page": page_number,
+            "invoice_number": result.get("invoice_number"),
+            "date": result.get("date"),
+            "vendor": result.get("vendor"),
+            "description": item.get("description") if item is not None else None,
+            "quantity": item.get("quantity") if item is not None else None,
+            "unit_price": item.get("unit_price") if item is not None else None,
+            "amount": item.get("amount") if item is not None else None,
+            "total": result.get("total"),
+        }
+        for item in items
+    ]
+
+
 def main() -> None:
     st.set_page_config(
         page_title="Invoice extractor",
         page_icon=":material/receipt_long:",
     )
     load_dotenv()
+    st.session_state.setdefault("invoice_results", pd.DataFrame())
+    st.session_state.setdefault("invoice_results_version", 0)
 
     st.html(
         """
@@ -108,30 +168,47 @@ def main() -> None:
 
     with st.container(key="invoice_hero"):
         st.title("Invoice Extractor", icon=":material/receipt_long:")
-        st.caption("Turn invoice images into structured line items.")
+        st.caption("Turn invoice images and PDFs into structured line items.")
 
     with st.container(key="invoice_workspace"):
-        uploaded_file = st.file_uploader(
-            "Upload an invoice image", type="image"
+        uploaded_files = st.file_uploader(
+            "Upload invoice images or PDFs",
+            type=["image", "application/pdf"],
+            accept_multiple_files=True,
         )
 
-        normalized_image = None
-        if uploaded_file is not None:
-            try:
-                normalized_image = normalize_image(uploaded_file.getvalue())
-            except ValueError as exc:
-                st.error(str(exc))
-            else:
+        prepared_files = []
+        if len(uploaded_files) > MAX_FILES_PER_BATCH:
+            st.error(f"Upload no more than {MAX_FILES_PER_BATCH} files per batch.")
+        else:
+            for uploaded_file in uploaded_files:
+                try:
+                    uploaded_data = uploaded_file.getvalue()
+                    if uploaded_file.name.lower().endswith(".pdf"):
+                        images = render_pdf_pages(uploaded_data)
+                    else:
+                        images = [normalize_image(uploaded_data)]
+                except ValueError as exc:
+                    prepared_files.append((uploaded_file.name, [], str(exc)))
+                    continue
+
+                prepared_files.append((uploaded_file.name, images, None))
                 st.image(
-                    normalized_image,
-                    caption="Uploaded invoice",
+                    images[0],
+                    caption=(
+                        "Page 1 of uploaded PDF"
+                        if uploaded_file.name.lower().endswith(".pdf")
+                        else "Uploaded invoice"
+                    ),
                     alt="Preview of the uploaded invoice",
                     width="stretch",
                 )
+                if uploaded_file.name.lower().endswith(".pdf") and len(images) > 1:
+                    st.caption(f"{uploaded_file.name} contains {len(images)} pages.")
 
         if st.button(
             "Extract",
-            disabled=normalized_image is None,
+            disabled=not uploaded_files or len(uploaded_files) > MAX_FILES_PER_BATCH,
             type="primary",
             icon=":material/auto_awesome:",
         ):
@@ -139,50 +216,139 @@ def main() -> None:
                 st.error("GROQ_API_KEY .env file mein set nahi hai.")
                 return
 
-            try:
-                raw = extract_data(encode_image(normalized_image))
-            except RateLimitError:
-                st.warning("Limit poori ho gayi, 1 minute baad dobara try karein.")
-                return
-            except (APIError, ValueError) as exc:
-                st.error(f"Invoice extraction failed: {exc}")
-                return
+            results = []
+            errors = []
+            totals = []
+            completed_files = 0
+            progress = st.progress(0, text="Starting batch...")
+            for file_index, (file_name, images, preparation_error) in enumerate(
+                prepared_files
+            ):
+                current_file = file_index + 1
+                progress.progress(
+                    file_index / len(prepared_files),
+                    text=(
+                        f"Processing {current_file}/{len(prepared_files)}: "
+                        f"{file_name}"
+                    ),
+                )
+                if preparation_error is not None:
+                    errors.append(
+                        {
+                            "file": file_name,
+                            "page": None,
+                            "error": preparation_error,
+                        }
+                    )
+                    progress.progress(
+                        current_file / len(prepared_files),
+                        text=f"Processed {current_file}/{len(prepared_files)} files",
+                    )
+                    continue
 
-            data = parse_json(raw)
-            if not data:
-                st.error("Model response mein valid JSON invoice data nahi mila.")
-                return
+                page_results = []
+                page_number = None
+                try:
+                    for page_number, image in enumerate(images, start=1):
+                        result = parse_json(
+                            extract_data_with_retries(encode_image(image))
+                        )
+                        if not result:
+                            raise ValueError(
+                                "Model response mein valid JSON invoice data nahi mila."
+                            )
+                        if not isinstance(result.get("items"), list):
+                            raise ValueError("Model response mein items array nahi hai.")
+                        if any(
+                            not isinstance(item, dict)
+                            for item in result["items"]
+                        ):
+                            raise ValueError(
+                                "Model response items must be JSON objects."
+                            )
+                        page_results.append(result)
+                        totals.append(
+                            (
+                                file_name,
+                                page_number,
+                                result.get("invoice_number"),
+                                result.get("total"),
+                            )
+                        )
+                except RateLimitError as exc:
+                    errors.append(
+                        {
+                            "file": file_name,
+                            "page": page_number,
+                            "error": (
+                                f"Rate limit persisted after "
+                                f"{MAX_RATE_LIMIT_RETRIES} retries: {exc}"
+                            ),
+                        }
+                    )
+                except (APIError, ValueError) as exc:
+                    errors.append(
+                        {"file": file_name, "page": page_number, "error": str(exc)}
+                    )
+                else:
+                    completed_files += 1
+                    for page_number, result in enumerate(page_results, start=1):
+                        results.extend(
+                            page_result_to_rows(file_name, page_number, result)
+                        )
 
-            items = data.get("items")
-            if not isinstance(items, list):
-                st.error("Model response mein items array nahi hai.")
-                return
+                progress.progress(
+                    current_file / len(prepared_files),
+                    text=f"Processed {current_file}/{len(prepared_files)} files",
+                )
 
-            st.subheader("Items")
-            st.dataframe(
-                items,
+            if completed_files:
+                st.session_state["invoice_results"] = pd.DataFrame(results)
+                st.session_state["invoice_results_version"] += 1
+
+            for file_name, page_number, invoice_number, total in totals:
+                invoice_label = (
+                    invoice_number
+                    if invoice_number is not None
+                    else "invoice number unavailable"
+                )
+                st.metric(
+                    f"{file_name} - page {page_number} - {invoice_label}",
+                    total if total is not None else "Not available",
+                )
+
+            if errors:
+                st.subheader("Files or pages that could not be processed")
+                st.dataframe(
+                    errors,
+                    width="stretch",
+                    alt="Files and pages that failed extraction, with error details",
+                )
+
+        invoice_results = st.session_state["invoice_results"]
+        if not invoice_results.empty:
+            st.subheader("Review and edit results")
+            edited_results = st.data_editor(
+                invoice_results.copy(),
+                key=(
+                    "invoice_results_editor_"
+                    f"{st.session_state['invoice_results_version']}"
+                ),
+                disabled=["file", "page"],
+                hide_index=True,
                 width="stretch",
-                alt="Extracted invoice line items",
+                alt="Editable invoice results with source file and page",
             )
-            total = data.get("total")
-            if total is None:
-                estimated_total = 0.0
-                for item in items:
-                    if not isinstance(item, dict):
-                        continue
-
-                    qty = item.get("qty")
-                    price = item.get("price")
-                    if isinstance(price, str):
-                        price = price.replace(",", "").lower().replace("rs", "").strip()
-                    try:
-                        estimated_total += float(qty) * float(price)
-                    except (TypeError, ValueError):
-                        continue
-
-                st.metric("Estimated total", estimated_total)
-            else:
-                st.metric("Total", total)
+            st.download_button(
+                "Download edited results (Excel)",
+                data=dataframe_to_excel(edited_results),
+                file_name="invoice_results.xlsx",
+                mime=(
+                    "application/vnd.openxmlformats-officedocument."
+                    "spreadsheetml.sheet"
+                ),
+                on_click="ignore",
+            )
 
 
 if __name__ == "__main__":

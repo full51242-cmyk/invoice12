@@ -1,6 +1,9 @@
 groq
 langchain-core
 langchain-groq
+openpyxl
+pandas
 python-dotenv
 Pillow
+pymupdf
 streamlit
