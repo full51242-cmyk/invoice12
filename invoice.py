@@ -153,17 +153,17 @@ def main() -> None:
         st.error("APP_PASSWORD is not configured. Set it in Streamlit secrets or .env.")
         st.stop()
 
-    st.session_state.setdefault("app_authenticated", False)
-    if not st.session_state["app_authenticated"]:
-        entered_password = st.text_input("Password", type="password")
-        if st.button("Log in", type="primary"):
+    if st.session_state.get("auth") is not True:
+        with st.form("auth_form"):
+            entered_password = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Log in", type="primary")
+        if submitted:
             if hmac.compare_digest(entered_password, app_password):
-                st.session_state["app_authenticated"] = True
+                st.session_state["auth"] = True
+                st.rerun()
             else:
                 st.error("Incorrect password.")
-
-        if not st.session_state["app_authenticated"]:
-            st.stop()
+        st.stop()
 
     st.session_state.setdefault("invoice_results", pd.DataFrame())
     st.session_state.setdefault("invoice_results_version", 0)
