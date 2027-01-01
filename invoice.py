@@ -1,5 +1,4 @@
 import base64
-import hmac
 import io
 import json
 import os
@@ -10,7 +9,6 @@ import pandas as pd
 import pymupdf
 import streamlit as st
 from dotenv import load_dotenv
-from streamlit.errors import StreamlitSecretNotFoundError
 from groq import APIError, RateLimitError
 from langchain_core.messages import HumanMessage
 from langchain_groq import ChatGroq
@@ -144,27 +142,6 @@ def main() -> None:
         page_icon=":material/receipt_long:",
     )
     load_dotenv()
-    try:
-        app_password = st.secrets["APP_PASSWORD"]
-    except (KeyError, StreamlitSecretNotFoundError):
-        app_password = os.getenv("APP_PASSWORD")
-
-    if not isinstance(app_password, str) or not app_password:
-        st.error("APP_PASSWORD is not configured. Set it in Streamlit secrets or .env.")
-        st.stop()
-
-    if st.session_state.get("auth") is not True:
-        with st.form("auth_form"):
-            entered_password = st.text_input("Password", type="password")
-            submitted = st.form_submit_button("Log in", type="primary")
-        if submitted:
-            if hmac.compare_digest(entered_password, app_password):
-                st.session_state["auth"] = True
-                st.rerun()
-            else:
-                st.error("Incorrect password.")
-        st.stop()
-
     st.session_state.setdefault("invoice_results", pd.DataFrame())
     st.session_state.setdefault("invoice_results_version", 0)
 
